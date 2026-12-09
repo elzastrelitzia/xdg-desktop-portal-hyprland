@@ -42,6 +42,9 @@ class CCZxdgOutputManagerV1;
 class CCZxdgOutputV1;
 class CCExtImageCopyCaptureManagerV1;
 class CCHyprlandWorkspaceImageCaptureSourceManagerV1;
+class CCWlSeat;
+class CCWlPointer;
+class CCExtOutputImageCaptureSourceManagerV1;
 
 struct SOutput {
     SOutput(SP<CCWlOutput>);
@@ -110,6 +113,10 @@ class CPortalManager {
         SP<CCZwpLinuxDmabufFeedbackV1>                     linuxDmabufFeedback;
         SP<CCZxdgOutputManagerV1>                          xdgOutputManager;
         SP<CCWlShm>                                        shm;
+        // cursor metadata (ScreenCast cursor_mode METADATA)
+        SP<CCWlSeat>                                  seat;
+        SP<CCWlPointer>                               pointer;
+        SP<CCExtOutputImageCaptureSourceManagerV1>    outputSourceMgr;
         gbm_bo*                                            gbm       = nullptr;
         gbm_device*                                        gbmDevice = nullptr;
         struct {

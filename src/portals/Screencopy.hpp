@@ -2,6 +2,8 @@
 
 #include "wlr-screencopy-unstable-v1.hpp"
 #include "hyprland-toplevel-export-v1.hpp"
+#include "ext-image-copy-capture-v1.hpp"
+#include "ext-image-capture-source-v1.hpp"
 #include <cstdint>
 #include <hyprutils/memory/UniquePtr.hpp>
 #include <hyprutils/memory/WeakPtr.hpp>
@@ -11,6 +13,7 @@
 #include "../shared/Session.hpp"
 #include "../dbusDefines.hpp"
 #include <chrono>
+struct SOutput;
 
 enum sourceTypes {
     MONITOR = 1,
@@ -78,6 +81,8 @@ class CScreencopyPortal {
 
         void                                      startCopy();
         void                                      initCallbacks();
+        bool                                      setupCursorMetadata();
+        void                                      teardownCursorMetadata();
         bool                                      initWorkspaceCapture();
         void                                      updateWorkspaceConstraints();
         void                                      startWorkspaceCopy();
@@ -119,6 +124,31 @@ class CScreencopyPortal {
             } damage[4];
             uint32_t damageCount = 0;
         } sharingData;
+
+        // cursor_mode METADATA: the pointer is followed with one ext-image-copy-capture cursor session per
+        // output, and its position relative to the shared area is attached to every buffer as SPA_META_Cursor.
+        struct SCursorMeta {
+            struct SOutputCursor {
+                const SOutput*                           output = nullptr;
+                SP<CCExtImageCaptureSourceV1>            source;
+                SP<CCExtImageCopyCaptureCursorSessionV1> session;
+                bool                                     positionValid = false;
+                int32_t                                  x = 0, y = 0;
+            };
+            std::vector<std::unique_ptr<SOutputCursor>> outputs;
+
+            // the shared area in global logical coordinates
+            bool     areaValid = false;
+            double   areaX = 0, areaY = 0, areaW = 0, areaH = 0;
+
+            // window shares: the area follows the window, looked up through Hyprland's IPC
+            uint64_t                              windowAddress = 0;
+            std::chrono::steady_clock::time_point windowQueried;
+            void                                  refreshWindowArea(bool force);
+
+            // pointer position relative to the area's top-left, in logical px; false if outside
+            bool pointerInArea(double& x, double& y) const;
+        } cursorMeta;
 
         void onCloseRequest(sdbus::MethodCall&);
         void onCloseSession(sdbus::MethodCall&);

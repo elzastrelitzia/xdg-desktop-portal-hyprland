@@ -289,7 +289,10 @@ void CFileList::click(size_t index) {
     m_lastClicked           = DOUBLE_CLICK ? std::nullopt : std::optional{index};
     m_lastClickTime         = NOW;
 
-    const auto MODS = m_backend->currentModifiers();
+    // NOTE: hyprtoolkit 0.7.0's IBackend has no currentModifiers(); shift/ctrl multi-select in the file
+    // picker is unavailable until that API is restored. Single-click selection is unaffected.
+    // This is unrelated to the cursor metadata, but without this, build will fail.
+    const uint32_t MODS = 0;
 
     // the second click of a double click must not toggle the entry back off
     if (DOUBLE_CLICK)
