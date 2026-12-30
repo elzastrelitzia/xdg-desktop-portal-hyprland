@@ -17,12 +17,18 @@
 #include "linux-dmabuf-v1.hpp"
 #include <poll.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <cstdio>
 #include <hyprutils/math/Vector2D.hpp>
 
 using namespace Hyprutils::Math;
 
 constexpr static int MAX_RETRIES        = 10;
 constexpr static int MAX_DMABUF_RETRIES = 2;
+
+// room for a cursor bitmap up to 256x256 RGBA, so a bitmap can be added later without renegotiating
+constexpr static int CURSOR_META_SIZE = sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 256 * 256 * 4;
 
 dbUasv               CScreencopyPortal::onCreateSession(sdbus::ObjectPath requestHandle, sdbus::ObjectPath sessionHandle, std::string appID,
                                                         std::unordered_map<std::string, sdbus::Variant> opts) {
@@ -80,17 +86,18 @@ dbUasv CScreencopyPortal::onSelectSources(sdbus::ObjectPath requestHandle, sdbus
     }
 
     PSESSION->persistMode = 0;
+    uint32_t              requestedCursorMode = 0;
     for (auto& [key, val] : options) {
         if (key == "restore_data")
             continue;
 
         if (key == "cursor_mode") {
             auto mode = val.get<uint32_t>();
-            if (mode == METADATA) {
-                // the portal spec actually says to kill the session here, but what's the point
+            if (mode != HIDDEN && mode != EMBEDDED && mode != METADATA) {
                 Debug::log(LOG, "[screencopy] unsupported cursor_mode {}, fallback to {}", mode, PSESSION->cursorMode);
             } else {
-                PSESSION->cursorMode = mode;
+                PSESSION->cursorMode   = mode;
+                requestedCursorMode    = mode;
                 Debug::log(LOG, "[screencopy] option cursor_mode to {}", PSESSION->cursorMode);
             }
         } else if (key == "persist_mode") {
@@ -150,7 +157,8 @@ dbUasv CScreencopyPortal::onSelectSources(sdbus::ObjectPath requestHandle, sdbus
             if (SHAREDATA.type != TYPE_INVALID) {
                 Debug::log(LOG, "[screencopy] restore grant consumed, not prompting");
                 SHAREDATA.allowToken  = true;
-                PSESSION->cursorMode  = DATA->cursorMode;
+                // an explicit cursor_mode from the app wins over the one remembered in the token
+                PSESSION->cursorMode  = requestedCursorMode ? requestedCursorMode : DATA->cursorMode;
                 PSESSION->persistMode = DATA->persistMode;
             }
         }
@@ -325,6 +333,13 @@ bool CScreencopyPortal::startSharing(CScreencopyPortal::SSession* pSession) {
     }
 
     pSession->sharingData.active = true;
+
+    if (pSession->cursorMode == METADATA && !pSession->setupCursorMetadata()) {
+        // can't track the cursor for this selection, at least keep it visible in the frames
+        Debug::log(WARN, "[screencopy] cursor metadata unavailable for this selection, falling back to embedded cursor");
+        pSession->cursorMode = EMBEDDED;
+    }
+
     const auto FAIL              = [&]() {
         m_pPipewire->destroyStream(pSession);
         return false;
@@ -368,6 +383,154 @@ bool CScreencopyPortal::startSharing(CScreencopyPortal::SSession* pSession) {
 
     Debug::log(TRACE, "[sc] queued frame in {}ms", 1000.0 / pSession->sharingData.framerate);
     return true;
+}
+
+// Hyprland's ext-image-copy-capture cursor sessions report positions in logical px relative to the source's
+// logical box (the protocol asks for buffer px relative to the captured buffer). Output sources therefore give
+// global logical coordinates once the output's logical position is added, which is what everything here uses.
+static bool outputLogicalBox(const SOutput* o, double& x, double& y, double& w, double& h) {
+    x = o->logicalX;
+    y = o->logicalY;
+    if (o->logicalSizeValid && o->logicalWidth > 0 && o->logicalHeight > 0) {
+        w = o->logicalWidth;
+        h = o->logicalHeight;
+    } else {
+        const bool ROTATED = o->transform % 2 == 1;
+        w                  = (ROTATED ? o->height : o->width) / o->scale;
+        h                  = (ROTATED ? o->width : o->height) / o->scale;
+    }
+    return w > 0 && h > 0;
+}
+
+bool CScreencopyPortal::SSession::SCursorMeta::pointerInArea(double& x, double& y) const {
+    if (!areaValid)
+        return false;
+    for (const auto& oc : outputs) {
+        double ox, oy, ow, oh;
+        // a session "enters" as soon as the cursor image touches the output; the hotspot decides which one it's on
+        if (!oc->positionValid || !outputLogicalBox(oc->output, ox, oy, ow, oh) || oc->x < 0 || oc->y < 0 || oc->x >= ow || oc->y >= oh)
+            continue;
+        x = ox + oc->x - areaX;
+        y = oy + oc->y - areaY;
+        return x >= 0 && y >= 0 && x < areaW && y < areaH;
+    }
+    return false;
+}
+
+// No Wayland protocol tells a client where a window is, so window shares ask Hyprland's IPC for the window's
+// position and size, at most every 100ms while the pointer moves. That follows a window moved or resized
+// mid-recording.
+void CScreencopyPortal::SSession::SCursorMeta::refreshWindowArea(bool force) {
+    const auto NOW = std::chrono::steady_clock::now();
+    if (!windowAddress || (!force && NOW - windowQueried < std::chrono::milliseconds(100)))
+        return;
+    windowQueried = NOW;
+
+    const char* XDG = getenv("XDG_RUNTIME_DIR");
+    const char* HIS = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!XDG || !HIS)
+        return;
+
+    sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/hypr/%s/.socket.sock", XDG, HIS);
+    const int FD = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (FD < 0)
+        return;
+    const timeval TIMEOUT = {.tv_sec = 0, .tv_usec = 200000};
+    setsockopt(FD, SOL_SOCKET, SO_RCVTIMEO, &TIMEOUT, sizeof(TIMEOUT));
+    setsockopt(FD, SOL_SOCKET, SO_SNDTIMEO, &TIMEOUT, sizeof(TIMEOUT));
+    std::string reply;
+    if (connect(FD, (sockaddr*)&addr, sizeof(addr)) == 0 && write(FD, "clients", 7) == 7) {
+        char    buf[8192];
+        ssize_t n;
+        while ((n = read(FD, buf, sizeof(buf))) > 0)
+            reply.append(buf, n);
+    }
+    close(FD);
+
+    // "Window <hex address> -> <title>:" followed by tab-indented "key: value" lines
+    const auto START = reply.find(std::format("Window {:x} -> ", windowAddress));
+    if (START == std::string::npos)
+        return;
+    const auto END   = reply.find("\nWindow ", START + 1);
+    const auto BLOCK = reply.substr(START, END == std::string::npos ? std::string::npos : END - START);
+    const auto AT = BLOCK.find("\n\tat: "), SIZE = BLOCK.find("\n\tsize: ");
+    double     x, y, w, h;
+    if (AT == std::string::npos || SIZE == std::string::npos || sscanf(BLOCK.c_str() + AT, "\n\tat: %lf,%lf", &x, &y) != 2 ||
+        sscanf(BLOCK.c_str() + SIZE, "\n\tsize: %lf,%lf", &w, &h) != 2 || w <= 0 || h <= 0)
+        return;
+
+    if (!areaValid || x != areaX || y != areaY || w != areaW || h != areaH)
+        Debug::log(LOG, "[screencopy] cursor metadata: window at {},{} size {}x{}", x, y, w, h);
+    areaX = x, areaY = y, areaW = w, areaH = h;
+    areaValid = true;
+}
+
+bool CScreencopyPortal::SSession::setupCursorMetadata() {
+    const auto& WL = g_pPortalManager->m_sWaylandConnection;
+
+    if (!WL.icc || !WL.outputSourceMgr || !WL.pointer) {
+        Debug::log(LOG, "[screencopy] cursor metadata: compositor lacks ext-image-copy-capture or no pointer");
+        return false;
+    }
+
+    teardownCursorMetadata();
+
+    switch (selection.type) {
+        case TYPE_OUTPUT:
+        case TYPE_GEOMETRY: {
+            const auto POUTPUT = g_pPortalManager->getOutputFromName(selection.output);
+            if (!POUTPUT || !outputLogicalBox(POUTPUT, cursorMeta.areaX, cursorMeta.areaY, cursorMeta.areaW, cursorMeta.areaH))
+                return false;
+            if (selection.type == TYPE_GEOMETRY) {
+                // the region is in logical coordinates relative to its output
+                cursorMeta.areaX += selection.x;
+                cursorMeta.areaY += selection.y;
+                cursorMeta.areaW = selection.w;
+                cursorMeta.areaH = selection.h;
+            }
+            cursorMeta.areaValid = true;
+            break;
+        }
+        case TYPE_WINDOW: {
+            const auto& MAPPING = g_pPortalManager->m_sHelpers.toplevelMapping;
+            cursorMeta.windowAddress = MAPPING && selection.windowHandle ? MAPPING->getWindowForToplevel(selection.windowHandle) : 0;
+            cursorMeta.refreshWindowArea(true);
+            if (!cursorMeta.areaValid) {
+                Debug::log(LOG, "[screencopy] cursor metadata: couldn't locate window {:x}", cursorMeta.windowAddress);
+                return false;
+            }
+            break;
+        }
+        default: Debug::log(LOG, "[screencopy] cursor metadata: selection type {} not supported", (int)selection.type); return false;
+    }
+
+    for (const auto& o : g_pPortalManager->getAllOutputs()) {
+        auto oc     = std::make_unique<SCursorMeta::SOutputCursor>();
+        auto PCURSOR = oc.get();
+        oc->output  = o.get();
+        oc->source  = makeShared<CCExtImageCaptureSourceV1>(WL.outputSourceMgr->sendCreateSource(o->output->resource()));
+        oc->session = makeShared<CCExtImageCopyCaptureCursorSessionV1>(WL.icc->sendCreatePointerCursorSession(oc->source->resource(), WL.pointer->resource()));
+        oc->session->setEnter([PCURSOR](CCExtImageCopyCaptureCursorSessionV1* r) { PCURSOR->positionValid = true; });
+        oc->session->setLeave([PCURSOR](CCExtImageCopyCaptureCursorSessionV1* r) { PCURSOR->positionValid = false; });
+        oc->session->setPosition([this, PCURSOR](CCExtImageCopyCaptureCursorSessionV1* r, int32_t x, int32_t y) {
+            PCURSOR->positionValid = true;
+            PCURSOR->x = x;
+            PCURSOR->y = y;
+            cursorMeta.refreshWindowArea(false);
+        });
+        cursorMeta.outputs.emplace_back(std::move(oc));
+    }
+
+    Debug::log(LOG, "[screencopy] cursor metadata enabled (type {}, area {},{} {}x{})", (int)selection.type, cursorMeta.areaX, cursorMeta.areaY, cursorMeta.areaW,
+               cursorMeta.areaH);
+    return true;
+}
+
+void CScreencopyPortal::SSession::teardownCursorMetadata() {
+    cursorMeta.outputs.clear(); // destroys the sessions, so no callback outlives this
+    cursorMeta.areaValid     = false;
+    cursorMeta.windowAddress = 0;
 }
 
 void CScreencopyPortal::startFrameCopy(CScreencopyPortal::SSession* pSession) {
@@ -564,7 +727,14 @@ void CScreencopyPortal::SSession::initCallbacks() {
                 return;
             }
 
-            sharingData.frameCallback->sendCopyWithDamage(PSTREAM->currentPWBuffer->wlBuffer->resource());
+            if (cursorMode == METADATA) {
+                // the cursor isn't in the image, so moving it causes no damage; copy every frame so
+                // positions keep flowing while the screen is otherwise still
+                sharingData.damageCount = 1;
+                sharingData.damage[0]   = {0, 0, sharingData.frameInfoDMA.w, sharingData.frameInfoDMA.h};
+                sharingData.frameCallback->sendCopy(PSTREAM->currentPWBuffer->wlBuffer->resource());
+            } else
+                sharingData.frameCallback->sendCopyWithDamage(PSTREAM->currentPWBuffer->wlBuffer->resource());
             sharingData.copyRetries = 0;
 
             Debug::log(TRACE, "[sc] wlr frame copied");
@@ -689,7 +859,12 @@ void CScreencopyPortal::SSession::initCallbacks() {
                 return;
             }
 
-            sharingData.windowFrameCallback->sendCopy(PSTREAM->currentPWBuffer->wlBuffer->resource(), false);
+            if (cursorMode == METADATA) {
+                sharingData.damageCount = 1;
+                sharingData.damage[0]   = {0, 0, sharingData.frameInfoDMA.w, sharingData.frameInfoDMA.h};
+            }
+            // ignore damage in METADATA mode; cursor-only movement must still produce buffers
+            sharingData.windowFrameCallback->sendCopy(PSTREAM->currentPWBuffer->wlBuffer->resource(), cursorMode == METADATA);
             sharingData.copyRetries = 0;
 
             Debug::log(TRACE, "[sc] hl frame copied");
@@ -782,7 +957,11 @@ CScreencopyPortal::CScreencopyPortal(SP<CCZwlrScreencopyManagerV1> mgr) {
                     sdbus::registerMethod("Start").implementedAs([this](sdbus::ObjectPath o1, sdbus::ObjectPath o2, std::string s1, std::string s2,
                                                                         std::unordered_map<std::string, sdbus::Variant> m1) { return onStart(o1, o2, s1, s2, m1); }),
                     sdbus::registerProperty("AvailableSourceTypes").withGetter([]() { return uint32_t{VIRTUAL | MONITOR | WINDOW}; }),
-                    sdbus::registerProperty("AvailableCursorModes").withGetter([]() { return uint32_t{HIDDEN | EMBEDDED}; }),
+                    sdbus::registerProperty("AvailableCursorModes").withGetter([]() {
+                        // METADATA needs ext-image-copy-capture cursor sessions from the compositor
+                        const auto& WL = g_pPortalManager->m_sWaylandConnection;
+                        return uint32_t{HIDDEN | EMBEDDED | ((WL.icc && WL.outputSourceMgr) ? uint32_t{METADATA} : uint32_t{0})};
+                    }),
                     sdbus::registerProperty("version").withGetter([]() { return uint32_t{6}; }))
         .forInterface(INTERFACE_NAME);
 
@@ -995,7 +1174,7 @@ static void pwStreamParamChanged(void* data, uint32_t id, const spa_pod* param) 
     }
 
     spa_pod_dynamic_builder dynBuilder[3];
-    const spa_pod*          params[4];
+    const spa_pod*          params[5];
     uint8_t                 params_buffer[3][1024];
 
     spa_pod_dynamic_builder_init(&dynBuilder[0], params_buffer[0], sizeof(params_buffer[0]), 2048);
@@ -1170,7 +1349,13 @@ static void pwStreamParamChanged(void* data, uint32_t id, const spa_pod* param) 
         &dynBuilder[2].b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage), SPA_PARAM_META_size,
         SPA_POD_CHOICE_RANGE_Int(sizeof(struct spa_meta_region) * 4, sizeof(struct spa_meta_region) * 1, sizeof(struct spa_meta_region) * 4));
 
-    pw_stream_update_params(PSTREAM->stream, params, 4);
+    uint32_t paramCount = 4;
+    if (PSTREAM->pSession->cursorMode == METADATA) {
+        params[paramCount++] = (const spa_pod*)spa_pod_builder_add_object(&dynBuilder[2].b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
+                                                                          SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size, SPA_POD_Int(CURSOR_META_SIZE));
+    }
+
+    pw_stream_update_params(PSTREAM->stream, params, paramCount);
     spa_pod_dynamic_builder_clean(&dynBuilder[0]);
     spa_pod_dynamic_builder_clean(&dynBuilder[1]);
     spa_pod_dynamic_builder_clean(&dynBuilder[2]);
@@ -1361,6 +1546,9 @@ void CPipewireConnection::destroyStream(CScreencopyPortal::SSession* pSession) {
     if (pSession->sharingData.active == false)
         return;
     pSession->sharingData.active = false;
+
+    pSession->teardownCursorMetadata();
+
     removeSessionFrameCallbacks(pSession);
     if (pSession->sharingData.icc)
         pSession->sharingData.icc->stop();
@@ -1570,6 +1758,33 @@ void CPipewireConnection::enqueue(CScreencopyPortal::SSession* pSession) {
             *damageRegion = SPA_REGION(0, 0, pSession->sharingData.frameInfoDMA.w, pSession->sharingData.frameInfoDMA.h);
             Debug::log(TRACE, "[pw]  | damage overflow, damaged whole");
         }
+    }
+
+    spa_meta_cursor* cursor = (spa_meta_cursor*)spa_buffer_find_meta_data(spaBuf, SPA_META_Cursor, sizeof(*cursor));
+    if (cursor) {
+        const auto&    CM = pSession->cursorMeta;
+        const uint32_t FW = pSession->sharingData.frameInfoDMA.w ? pSession->sharingData.frameInfoDMA.w : pSession->sharingData.frameInfoSHM.w;
+        const uint32_t FH = pSession->sharingData.frameInfoDMA.h ? pSession->sharingData.frameInfoDMA.h : pSession->sharingData.frameInfoSHM.h;
+        if (pSession->cursorMode == METADATA && CM.areaValid && FW && FH) {
+            double x, y;
+            const bool IN_AREA = CM.pointerInArea(x, y);
+            cursor->id    = 1;
+            cursor->flags = 0;
+            if (IN_AREA) {
+                // logical px within the area -> buffer px of this frame
+                cursor->position.x = std::lround(x * FW / CM.areaW);
+                cursor->position.y = std::lround(y * FH / CM.areaH);
+            } else {
+                // outside the shared area: report it off-frame so consumers hide it
+                cursor->position.x = -1;
+                cursor->position.y = -1;
+            }
+            cursor->hotspot.x     = 0;
+            cursor->hotspot.y     = 0;
+            cursor->bitmap_offset = 0; // no bitmap: consumers draw their own cursor
+            Debug::log(TRACE, "[pw]  | cursor {} {}", cursor->position.x, cursor->position.y);
+        } else
+            cursor->id = 0; // no cursor info for this buffer
     }
 
     spa_data* datas = spaBuf->datas;

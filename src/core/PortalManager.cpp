@@ -2,6 +2,7 @@
 #include "../helpers/Log.hpp"
 #include "../helpers/MiscFunctions.hpp"
 #include "ext-image-copy-capture-v1.hpp"
+#include "ext-image-capture-source-v1.hpp"
 #include "ext-workspace-v1.hpp"
 #include "hyprland-workspace-image-capture-source-v1.hpp"
 #include "xdg-output-unstable-v1.hpp"
@@ -260,6 +261,23 @@ void CPortalManager::onGlobal(uint32_t name, const char* interface, uint32_t ver
 
     else if (INTERFACE == wl_shm_interface.name)
         m_sWaylandConnection.shm = makeShared<CCWlShm>((wl_proxy*)wl_registry_bind((wl_registry*)m_sWaylandConnection.registry->resource(), name, &wl_shm_interface, version));
+
+    else if (INTERFACE == wl_seat_interface.name && !m_sWaylandConnection.seat) {
+        m_sWaylandConnection.seat =
+            makeShared<CCWlSeat>((wl_proxy*)wl_registry_bind((wl_registry*)m_sWaylandConnection.registry->resource(), name, &wl_seat_interface, std::min(version, 5u)));
+        m_sWaylandConnection.seat->setCapabilities([this](CCWlSeat* r, wl_seat_capability caps) {
+            if ((caps & WL_SEAT_CAPABILITY_POINTER) && !m_sWaylandConnection.pointer) {
+                m_sWaylandConnection.pointer = makeShared<CCWlPointer>(m_sWaylandConnection.seat->sendGetPointer());
+                Debug::log(LOG, "[core] got wl_pointer for cursor metadata");
+            } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && m_sWaylandConnection.pointer) {
+                m_sWaylandConnection.pointer.reset();
+            }
+        });
+    }
+
+    else if (INTERFACE == ext_output_image_capture_source_manager_v1_interface.name)
+        m_sWaylandConnection.outputSourceMgr = makeShared<CCExtOutputImageCaptureSourceManagerV1>(
+            (wl_proxy*)wl_registry_bind((wl_registry*)m_sWaylandConnection.registry->resource(), name, &ext_output_image_capture_source_manager_v1_interface, 1u));
 
     else if (INTERFACE == zwlr_foreign_toplevel_manager_v1_interface.name) {
         m_sHelpers.toplevel = std::make_unique<CToplevelManager>(name, version);
@@ -690,6 +708,9 @@ void CPortalManager::releaseWayland() {
     m_vOutputs.clear();
     m_sWaylandConnection.icc.reset();
     m_sWaylandConnection.workspaceSource.reset();
+    m_sWaylandConnection.seat.reset();
+    m_sWaylandConnection.pointer.reset();
+    m_sWaylandConnection.outputSourceMgr.reset();
     m_sWaylandConnection.linuxDmabufFeedback.reset();
     m_sWaylandConnection.linuxDmabuf.reset();
     m_sWaylandConnection.hyprlandToplevelMgr.reset();
