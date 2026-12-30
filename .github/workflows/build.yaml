@@ -53,8 +53,12 @@ jobs:
       - name: Configure
         run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 
-      - name: Build portal
-        run: cmake --build build --target xdg-desktop-portal-hyprland
+      - name: Build xdph
+        run: >
+          cmake --build build --target
+          xdg-desktop-portal-hyprland
+          hyprland-share-picker
+          hyprland-file-picker
 
       - name: Build tests
         run: >
@@ -67,16 +71,18 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
 
-      - name: Stage binary
+      - name: Stage binaries
         run: |
           mkdir -p artifact
           cp build/xdg-desktop-portal-hyprland artifact/
+          cp build/hyprland-share-picker/hyprland-share-picker artifact/
+          cp build/hyprland-file-picker/hyprland-file-picker artifact/
 
-      - name: Upload portal binary
+      - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
-          name: xdg-desktop-portal-hyprland-${{ github.sha }}
-          path: artifact/xdg-desktop-portal-hyprland
+          name: xdph-binaries-${{ github.sha }}
+          path: artifact/
           if-no-files-found: error
 
       - name: Publish GitHub release
@@ -92,11 +98,11 @@ jobs:
           fi
 
           if gh release view "$TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifact/xdg-desktop-portal-hyprland \
+            gh release upload "$TAG" artifact/* \
               --clobber \
               --repo "$GITHUB_REPO"
           else
-            gh release create "$TAG" artifact/xdg-desktop-portal-hyprland \
+            gh release create "$TAG" artifact/* \
               --repo "$GITHUB_REPO" \
               --target "$GITHUB_SHA" \
               --title "$TAG" \
